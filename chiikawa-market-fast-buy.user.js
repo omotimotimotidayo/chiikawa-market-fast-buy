@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.5
+// @version      1.4.0
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.5
+ *   Version: 1.4.0
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,7 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.3.5'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.4.0'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
@@ -101,6 +101,7 @@
     burstUntil: 0, burstTimer: null, pollInFlight: false, fastInFlight: 0,
     lastSuggestFastAt: 0, lastHeavyBurstAt: 0, lastFastStatusAt: 0,
     suggestPrefix: undefined, deepScanSig: '', deepScanning: false, scanPage: 2,
+    scheduleTime: store.get('scheduleTime', '11:00'), armedTarget: 0, buyNotBefore: 0, armTimer: null,
   };
 
   const kwItems = () => (state.kwItems || [])
@@ -202,6 +203,7 @@ border-radius:9px;border:1px solid #f0c3cd;background:#fff;color:#4a2c35;font-si
 #ck-start{background:#ff7d9c;color:#fff;margin-top:10px}#ck-start.stop{background:#d50000}
 #ck-once{background:#f3dbe1;color:#7a3b4c;margin-top:6px}
 #ck-request{background:#ff9f43;color:#fff;margin-top:6px}
+#ck-schedule-btn{background:#7c5cff;color:#fff;margin-top:6px}#ck-schedule-btn.armed{background:#d50000}
 #ck-kw-add{background:#f3dbe1;color:#7a3b4c;margin-top:2px;padding:7px}
 .ck-kw-row{display:flex;gap:6px;margin-bottom:6px}
 .ck-kw-row input{flex:1;min-width:0}
@@ -244,7 +246,10 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 <label class="chk"><input type="checkbox" id="ck-clear"> 検知したら先にカート内を全削除してから投入</label>
 <label class="chk"><input type="checkbox" id="ck-fallback"> 在庫・購入制限で弾かれたら数量を下げて確保を優先</label>
 <label class="chk"><input type="checkbox" id="ck-auto"> ページを開いたら自動で監視開始</label>
-<button id="ck-start" type="button">▶ 監視スタート</button>
+<label>予約時刻（時間指定・例 11:00）</label>
+<input type="text" id="ck-schedule" inputmode="numeric" placeholder="11:00">
+<button id="ck-start" type="button">▶ 今すぐ検知スタート</button>
+<button id="ck-schedule-btn" type="button">⏰ 予約検知（指定時刻に自動開始）</button>
 <button id="ck-request" type="button">🚀 リクエスト購入（60秒バースト）</button>
 <button id="ck-once" type="button">今すぐ1回だけAPIチェック</button>
 <div id="ck-status">待機中（検知はAPI応答のみ・決済の支払いは手動です）</div>
@@ -263,7 +268,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       worker: $('ck-worker'), intercept: $('ck-intercept'), all: $('ck-all'),
       collection: $('ck-collection'), collectionOn: $('ck-collection-on'),
       fallback: $('ck-fallback'), clear: $('ck-clear'), auto: $('ck-auto'), start: $('ck-start'),
-      request: $('ck-request'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
+      request: $('ck-request'), schedule: $('ck-schedule'), scheduleBtn: $('ck-schedule-btn'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
 
     // キーワード検索欄: デフォルト2欄・＋ボタンで追加（最大10欄）・×で削除（最低2欄は残す）
     const addKwRow = (value, qty) => {
@@ -295,15 +300,23 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       init.slice(0, 10).forEach(it => addKwRow(it.kw, it.qty));
     })();
     el.collection.addEventListener('change', save); el.collection.addEventListener('input', save);
+    el.schedule.addEventListener('change', save); el.schedule.addEventListener('input', save);
     el.kwAdd.addEventListener('click', () => { const inp = addKwRow('', 1); if (inp) inp.focus(); });
 
     el.interval.value = String(state.interval); el.mode.value = state.matchMode;
     el.worker.checked = !!state.useWorker; el.intercept.checked = !!state.useIntercept;
     el.all.checked = !!state.useAll; el.collectionOn.checked = !!state.useCollection;
-    el.collection.value = state.collection || ''; el.fallback.checked = !!state.fallbackQty; el.clear.checked = !!state.clearCartFirst; el.auto.checked = !!state.autoStart;
+    el.collection.value = state.collection || ''; el.schedule.value = state.scheduleTime || '11:00'; el.fallback.checked = !!state.fallbackQty; el.clear.checked = !!state.clearCartFirst; el.auto.checked = !!state.autoStart;
     [el.interval, el.mode, el.worker, el.intercept, el.all, el.collectionOn, el.fallback, el.clear, el.auto]
       .forEach(x => x.addEventListener('change', save));
-    el.start.addEventListener('click', () => state.running ? (stop(), log('監視を停止しました')) : start());
+    el.start.addEventListener('click', () => {
+      if (state.running) { stop(); log('監視を停止しました'); }
+      else { disarmSchedule(); start(); }
+    });
+    el.scheduleBtn.addEventListener('click', () => {
+      if (state.armedTarget) { stop(); log('⏰ 予約検知を解除しました'); }
+      else armSchedule();
+    });
 
     // 開閉トグル＋ドラッグ移動: ヘッダーを掴んで自由に移動できる。
     // タップ（ほぼ動かさない）=開閉、ドラッグ=移動、ダブルクリック=右下に戻す。
@@ -387,7 +400,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (!wasRunning && !state.buying) state.running = false;
     });
     el.request.addEventListener('click', () => {
-      save();
+      save(); disarmSchedule();
       if (!keywords().length) { log('⚠ キーワードを1つ以上入力してください（未入力では誤購入防止のため動きません）'); return; }
       const items = kwItems();
       log('🚀 リクエスト購入: ' + items.map(x => x.kw + '×' + x.qty + '個').join(' / ') +
@@ -398,6 +411,11 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 
     log('準備完了 v' + VERSION + ' by Muse。検知トリガーは内部APIのJSON応答のみです。');
     learnCurrentProductPage();
+    const savedArm = +store.get('armedTarget', 0);
+    if (savedArm > Date.now() && keywords().length) {
+      log('⏰ 保存されていた予約検知を復元します');
+      armSchedule(savedArm);
+    } else if (savedArm) store.set('armedTarget', 0);
     if (state.autoStart) start();
   }
 
@@ -410,11 +428,11 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.interval = Math.max(300, parseInt(el.interval.value, 10) || 500);
     state.matchMode = el.mode.value; state.useWorker = el.worker.checked;
     state.useIntercept = el.intercept.checked; state.useAll = el.all.checked; state.useCollection = el.collectionOn.checked;
-    state.collection = el.collection.value.trim();
+    state.collection = el.collection.value.trim(); state.scheduleTime = el.schedule.value.trim();
     state.fallbackQty = el.fallback.checked; state.clearCartFirst = el.clear.checked; state.autoStart = el.auto.checked;
     Object.entries({ kwItems: state.kwItems, interval: state.interval, matchMode: state.matchMode,
       useWorker: state.useWorker, useIntercept: state.useIntercept, useAll: state.useAll,
-      useCollection: state.useCollection, collection: state.collection,
+      useCollection: state.useCollection, collection: state.collection, scheduleTime: state.scheduleTime,
       fallbackQty: state.fallbackQty, clearCartFirst: state.clearCartFirst, autoStart: state.autoStart })
       .forEach(([k, v]) => store.set(k, v));
     if (state.worker) postConfig();
@@ -471,7 +489,18 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       stats.matched++;
       learnCandidate(p);
       const variant = chooseVariant(p, info.kw);
-      if (variant) { stats.inStock++; void buy(p, variant, source, info.qty); return stats; }
+      if (variant) {
+        stats.inStock++;
+        if (Date.now() < state.buyNotBefore) {
+          const wk = 'wait:' + (p.handle || p.id);
+          if (Date.now() - (noStockLogAt.get(wk) || 0) > 60000) {
+            noStockLogAt.set(wk, Date.now());
+            log('⏰ 一致・在庫あり（予約時刻まで待機中）: ' + (p.title || p.handle));
+          }
+          return stats;
+        }
+        void buy(p, variant, source, info.qty); return stats;
+      }
       // suggest等でバリアント情報が無いが在庫あり表示のものは、商品JSONで即解決
       if (!(p.variants || []).length && p.handle && p.available !== false) {
         stats.inStock++;
@@ -613,6 +642,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   async function buy(product, variant, source, wantQty) {
     wantQty = clampQty(wantQty);
     if (state.buying) return;
+    if (Date.now() < state.buyNotBefore) return; // 予約時刻までは候補学習のみ
     if (!acquireLock(variant.id)) { log('🔒 他タブが同じ商品を投入中。二重投入を防止しました'); return; }
     state.buying = true; state.seen.add(product.id);
     stopBurst(); stopWorker(); state.running = false;
@@ -1021,6 +1051,64 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     if (products.length) handleApiProducts(products, '経路B:傍受');
   });
 
+  // ---------- 予約検知（時間指定） ----------
+  function parseScheduleTime(str) {
+    const m = String(str || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!m) return null;
+    const h = +m[1], mi = +m[2], sec = +(m[3] || 0);
+    if (h > 23 || mi > 59 || sec > 59) return null;
+    const t = new Date(); t.setHours(h, mi, sec, 0);
+    if (t.getTime() <= Date.now() + 1000) t.setDate(t.getDate() + 1); // 過ぎていたら明日
+    return t.getTime();
+  }
+  function fmtRemain(ms) {
+    const s = Math.max(0, Math.ceil(ms / 1000));
+    const h = Math.floor(s / 3600), mi = Math.floor((s % 3600) / 60), sec = s % 60;
+    return (h ? h + '時間' : '') + mi + '分' + String(sec).padStart(2, '0') + '秒';
+  }
+  function disarmSchedule() {
+    if (state.armTimer) clearInterval(state.armTimer);
+    state.armTimer = null; state.armedTarget = 0; state.buyNotBefore = 0;
+    store.set('armedTarget', 0);
+    if (el.scheduleBtn) { el.scheduleBtn.textContent = '⏰ 予約検知（指定時刻に自動開始）'; el.scheduleBtn.classList.remove('armed'); }
+  }
+  function armSchedule(targetOverride) {
+    save();
+    if (!keywords().length) { log('⚠ キーワードを1つ以上入力してください'); return; }
+    const target = targetOverride || parseScheduleTime(state.scheduleTime);
+    if (!target) { log('⚠ 予約時刻の形式が違います（例: 11:00）'); return; }
+    disarmSchedule();
+    state.armedTarget = target; state.buyNotBefore = target;
+    store.set('armedTarget', target);
+    const tstr = new Date(target).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    log('⏰ 予約検知セット: ' + tstr + ' に自動開始します（あと' + fmtRemain(target - Date.now()) +
+      '）。それまでは候補学習のみで購入しません。このページを開いたままにしてください');
+    if (el.scheduleBtn) { el.scheduleBtn.textContent = '⏰ 予約検知中…（タップで解除）'; el.scheduleBtn.classList.add('armed'); }
+    if (!state.running) start();
+    let warmed = false;
+    state.armTimer = setInterval(() => {
+      const remain = state.armedTarget - Date.now();
+      if (remain <= 30000 && !warmed) {
+        warmed = true;
+        learnFromPage();
+        fetch('/cart.js?_ck=warm', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
+        log('⏰ まもなく予約時刻です（残り' + fmtRemain(remain) + '）');
+      }
+      if (remain <= 0) {
+        const at = state.armedTarget;
+        disarmSchedule();
+        log('⏰ 予約時刻になりました（' + new Date(at).toLocaleTimeString('ja-JP') + '）。検知・投入を開始します');
+        beep();
+        if (!state.running) start();
+        startBurst(60);
+        void pollOnce('予約時刻');
+        void deepScan('予約時刻');
+        return;
+      }
+      if (el.status) el.status.textContent = '⏰ 予約検知 待機中… あと' + fmtRemain(remain) + ' / 候補' + state.candidates.size + '件';
+    }, 250);
+  }
+
   // ---------- 開始 / 停止 ----------
   function start() {
     save();
@@ -1043,12 +1131,13 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     void deepScan('監視開始');
   }
   function stop() {
+    disarmSchedule();
     stopBurst();
     state.running = false;
     if (state.timer) clearTimeout(state.timer);
     stopWorker();
     if (el.dot) el.dot.classList.remove('on');
-    if (el.start) { el.start.textContent = '▶ 監視スタート'; el.start.classList.remove('stop'); }
+    if (el.start) { el.start.textContent = '▶ 今すぐ検知スタート'; el.start.classList.remove('stop'); }
   }
 
   // 決済画面では何もしない（支払いは手動）。パネルも出さない。
