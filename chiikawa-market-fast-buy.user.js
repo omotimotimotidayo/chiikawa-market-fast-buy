@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.3
+// @version      1.3.4
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.3
+ *   Version: 1.3.4
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,7 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.3.3'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.3.4'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
@@ -378,6 +378,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       log('手動APIチェック…');
       const wasRunning = state.running;
       if (!wasRunning) state.running = true; // 1回チェックでも検知→投入まで進める
+      learnFromPage();
       await pollOnce('手動');
       await deepScan('手動');
       void fastPollOnce();
@@ -719,6 +720,48 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.burstTimer = null;
   }
 
+  // ---------- ページから候補学習 ----------
+  // 全商品API・検索APIに載らない商品（コレクションページにだけ出る等）でも、
+  // 開いているページの商品リンク＋カード文言から候補を学習して単品API監視に回す
+  function learnFromPage() {
+    if (!keywords().length) return 0;
+    let learned = 0;
+    const seenHandle = new Set();
+    const consider = (handle, title) => {
+      if (!handle || seenHandle.has(handle) || state.candidates.has(handle)) return;
+      if (matchInfo({ title: title || '', handle })) {
+        seenHandle.add(handle);
+        learnCandidate({ handle, title: (title || handle).slice(0, 80) });
+        learned++;
+      }
+    };
+    // JSON-LD（ItemList等）
+    document.querySelectorAll('script[type="application/ld+json"]').forEach(sc => {
+      try {
+        const walk = (o) => {
+          if (!o || typeof o !== 'object') return;
+          const url = o.url || o['@id'] || '';
+          const m = String(url).match(/\/products\/([^/?#]+)/);
+          if (m && o.name) consider(decodeURIComponent(m[1]), o.name);
+          Object.values(o).forEach(walk);
+        };
+        walk(JSON.parse(sc.textContent));
+      } catch (_) {}
+    });
+    // 商品リンク＋カード文言
+    document.querySelectorAll('a[href*="/products/"]').forEach(a => {
+      const m = (a.getAttribute('href') || '').match(/\/products\/([^/?#]+)/);
+      if (!m) return;
+      let card = a.closest('li, article, .card, .grid__item');
+      if (!card) { let n = a; for (let i = 0; i < 5 && n.parentElement; i++) { n = n.parentElement;
+        if ((n.textContent || '').length > 40 && (n.textContent || '').length < 400) { card = n; break; } } }
+      const text = ((a.textContent || '') + ' ' + (card ? card.textContent : '')).replace(/\s+/g, ' ').trim();
+      consider(decodeURIComponent(m[1]), text);
+    });
+    if (learned) log('📌 ページから候補を' + learned + '件学習しました（単品APIで高速監視します）');
+    return learned;
+  }
+
   // ---------- 全件スキャン: 先頭250件に入っていない商品も候補学習する ----------
   async function deepScan(reason) {
     const sig = keywords().join('|') + '@' + collectionHandle();
@@ -742,7 +785,34 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       }
     } catch (e) {
       log('⚠ 全件スキャン中断: ' + e.message);
-    } finally {
+    }
+    // 全商品に載っていない商品は、コレクション側にだけ出ている場合がある
+    if (!matched && state.running && !state.buying) {
+      try {
+        const cd = await fetchJson(ORIGIN + '/collections.json?limit=250');
+        const cols = (cd && cd.collections) || [];
+        const toks = keywords().flatMap(k => k.split(/\s+/).map(norm)).filter(Boolean);
+        cols.sort((a, b) => {
+          const score = (c) => toks.filter(t => norm(c.title).includes(t)).length;
+          return score(b) - score(a);
+        });
+        log('🔎 コレクション横断スキャン: ' + cols.length + 'コレクションを確認します…');
+        for (const c of cols.slice(0, 80)) {
+          if (!state.running || state.buying || matched > 0) break;
+          if (!c.handle || c.handle === 'all') continue;
+          const d = await fetchJson(ORIGIN + '/collections/' + encodeURIComponent(c.handle) +
+            '/products.json?limit=250');
+          const products = (d && d.products) || [];
+          total += products.length;
+          const st = handleApiProducts(products, 'コレクション:' + c.handle);
+          matched += st.matched;
+          if (matched > 0) log('🔎 コレクション「' + (c.title || c.handle) + '」で一致しました');
+        }
+      } catch (e) {
+        log('⚠ コレクション横断スキャン中断: ' + e.message);
+      }
+    }
+    {
       state.deepScanning = false;
       if (matched > 0) state.deepScanSig = sig;
       log('🔎 全件スキャン終了: ' + Math.max(page, 1) + 'ページ / 合計' + total + '件 / 一致' + matched +
@@ -806,6 +876,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   }
   async function loop() {
     if (!state.running) return;
+    if (!state.candidates.size) learnFromPage();
     void fastPollOnce();
     await pollOnce('経路C');
     if (!state.running || state.buying) return;
@@ -955,6 +1026,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     injectInterceptor();
     startWorker();
     fetch('/cart.js?_ck=warm', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
+    learnFromPage();
     void loop();
     void deepScan('監視開始');
   }
