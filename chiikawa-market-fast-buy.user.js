@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.1
+// @version      1.3.2
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.1
+ *   Version: 1.3.2
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,6 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
+  const VERSION = '1.3.2'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250';
   const CART_ADD_URL = '/cart/add.js';
@@ -218,11 +219,12 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 #ck-panel.collapsed{width:auto;min-width:210px}
 #ck-panel.collapsed>*:not(.ck-head){display:none!important}
 #ck-panel.collapsed .ck-head h3{white-space:nowrap}
+.ck-ver{font-size:11px;font-weight:700;color:#fff;background:#ff7d9c;border-radius:8px;padding:1px 7px;vertical-align:1px}
 .ck-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c9a3ad;margin-right:5px}
 .ck-dot.on{background:#00c853;box-shadow:0 0 8px #00c853}
 @media (max-height:740px){#ck-log{height:50px}}
 </style>
-<div class="ck-head" id="ck-head" title="ドラッグで移動 / タップで開閉 / ダブルクリックで右下に戻す"><h3><span class="ck-dot" id="ck-dot"></span>ちいかわ 内部API検知</h3><button id="ck-toggle" type="button" title="開く / 閉じる">－</button></div>
+<div class="ck-head" id="ck-head" title="ドラッグで移動 / タップで開閉 / ダブルクリックで右下に戻す"><h3><span class="ck-dot" id="ck-dot"></span>ちいかわ 内部API検知 <span class="ck-ver">v${VERSION}</span></h3><button id="ck-toggle" type="button" title="開く / 閉じる">－</button></div>
 <label>キーワード検索欄（各欄に数量1〜10・空欄は無視）</label>
 <div id="ck-kws"></div>
 <button id="ck-kw-add" type="button">＋ キーワード検索欄を追加</button>
@@ -389,7 +391,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (state.running) startBurst(60);
     });
 
-    log('準備完了 v1.3.1 by Muse。検知トリガーは内部APIのJSON応答のみです。');
+    log('準備完了 v' + VERSION + ' by Muse。検知トリガーは内部APIのJSON応答のみです。');
     learnCurrentProductPage();
     if (state.autoStart) start();
   }

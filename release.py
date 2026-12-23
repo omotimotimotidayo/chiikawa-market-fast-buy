@@ -52,7 +52,7 @@ def main() -> int:
         new_version = bump(version, args.bump)
         s = s.replace(f"@version      {version}", f"@version      {new_version}")
         s = s.replace(f"Version: {version}", f"Version: {new_version}")
-        s = s.replace(f"準備完了 v{version}", f"準備完了 v{new_version}")
+        s = s.replace(f"const VERSION = '{version}'", f"const VERSION = '{new_version}'")
         version = new_version
 
     if args.base_url:
