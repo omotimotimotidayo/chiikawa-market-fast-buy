@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.4
+// @version      1.3.5
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.4
+ *   Version: 1.3.5
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,7 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.3.4'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.3.5'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
@@ -91,6 +91,7 @@
     // 2欄は「別々の商品」を狙う使い方が多いため既定は「いずれかを含む」
     matchMode: store.get('matchMode', 'any'),
     fallbackQty: store.get('fallbackQty', true),
+    clearCartFirst: store.get('clearCartFirst', true),
     useWorker: store.get('useWorker', true),
     useIntercept: store.get('useIntercept', true),
     useAll: store.get('useAll', true),
@@ -240,6 +241,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 <label class="chk"><input type="checkbox" id="ck-intercept"> 経路B: サイトの内部API通信を傍受</label>
 <label class="chk"><input type="checkbox" id="ck-collection-on"> コレクションAPIで検知（/collections/…/products.json）</label>
 <label class="chk"><input type="checkbox" id="ck-all"> 全商品API(/products.json)も安全網で監視</label>
+<label class="chk"><input type="checkbox" id="ck-clear"> 検知したら先にカート内を全削除してから投入</label>
 <label class="chk"><input type="checkbox" id="ck-fallback"> 在庫・購入制限で弾かれたら数量を下げて確保を優先</label>
 <label class="chk"><input type="checkbox" id="ck-auto"> ページを開いたら自動で監視開始</label>
 <button id="ck-start" type="button">▶ 監視スタート</button>
@@ -260,7 +262,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     el = { kws: $('ck-kws'), kwAdd: $('ck-kw-add'), interval: $('ck-interval'), mode: $('ck-mode'),
       worker: $('ck-worker'), intercept: $('ck-intercept'), all: $('ck-all'),
       collection: $('ck-collection'), collectionOn: $('ck-collection-on'),
-      fallback: $('ck-fallback'), auto: $('ck-auto'), start: $('ck-start'),
+      fallback: $('ck-fallback'), clear: $('ck-clear'), auto: $('ck-auto'), start: $('ck-start'),
       request: $('ck-request'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
 
     // キーワード検索欄: デフォルト2欄・＋ボタンで追加（最大10欄）・×で削除（最低2欄は残す）
@@ -298,8 +300,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     el.interval.value = String(state.interval); el.mode.value = state.matchMode;
     el.worker.checked = !!state.useWorker; el.intercept.checked = !!state.useIntercept;
     el.all.checked = !!state.useAll; el.collectionOn.checked = !!state.useCollection;
-    el.collection.value = state.collection || ''; el.fallback.checked = !!state.fallbackQty; el.auto.checked = !!state.autoStart;
-    [el.interval, el.mode, el.worker, el.intercept, el.all, el.collectionOn, el.fallback, el.auto]
+    el.collection.value = state.collection || ''; el.fallback.checked = !!state.fallbackQty; el.clear.checked = !!state.clearCartFirst; el.auto.checked = !!state.autoStart;
+    [el.interval, el.mode, el.worker, el.intercept, el.all, el.collectionOn, el.fallback, el.clear, el.auto]
       .forEach(x => x.addEventListener('change', save));
     el.start.addEventListener('click', () => state.running ? (stop(), log('監視を停止しました')) : start());
 
@@ -409,11 +411,11 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.matchMode = el.mode.value; state.useWorker = el.worker.checked;
     state.useIntercept = el.intercept.checked; state.useAll = el.all.checked; state.useCollection = el.collectionOn.checked;
     state.collection = el.collection.value.trim();
-    state.fallbackQty = el.fallback.checked; state.autoStart = el.auto.checked;
+    state.fallbackQty = el.fallback.checked; state.clearCartFirst = el.clear.checked; state.autoStart = el.auto.checked;
     Object.entries({ kwItems: state.kwItems, interval: state.interval, matchMode: state.matchMode,
       useWorker: state.useWorker, useIntercept: state.useIntercept, useAll: state.useAll,
       useCollection: state.useCollection, collection: state.collection,
-      fallbackQty: state.fallbackQty, autoStart: state.autoStart })
+      fallbackQty: state.fallbackQty, clearCartFirst: state.clearCartFirst, autoStart: state.autoStart })
       .forEach(([k, v]) => store.set(k, v));
     if (state.worker) postConfig();
   }
@@ -621,6 +623,16 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
         (variant.title && variant.title !== 'Default Title' ? ' / ' + variant.title : '') +
         ' ×' + wantQty + '個');
       beep();
+
+      // 検知したら先にカート内を全削除（古い商品が残ったまま決済に行かないように）
+      if (state.clearCartFirst) {
+        try {
+          const cr = await fetch('/cart/clear.js', { method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: '{}' });
+          if (cr.ok) log('🗑 カート内を全削除しました');
+          else log('⚠ カート全削除に失敗 HTTP ' + cr.status + '（そのまま投入を続けます）');
+        } catch (e) { log('⚠ カート全削除エラー: ' + e.message + '（そのまま投入を続けます）'); }
+      }
 
       // 事前確認: 入れるのは不足分だけ（選択数量を超えない）
       let existing = 0, verifiedByResponse = false;
