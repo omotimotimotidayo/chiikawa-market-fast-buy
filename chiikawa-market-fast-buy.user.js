@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.2.1
+// @version      1.3.0
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.2.1
+ *   Version: 1.3.0
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -34,6 +34,9 @@
    *
    *  経路A: Web Worker ポーリング（既定ON）
    *    Worker内のタイマーはタブ表示状態で間引かれにくい。
+   *    - GET /collections/<対象>/products.json?limit=250
+   *        （コレクションから検知。対象はパネルで指定、空欄なら
+   *          開いているコレクション、無ければ全商品 all）
    *    - GET /search/suggest.json?q=<キーワード>
    *        （unavailable_products=show で売り切れ・販売開始前も拾い、
    *          商品ハンドルを「候補」として学習します）
@@ -41,6 +44,7 @@
    *    ページ本体の fetch / XHR を差し替え、サイトが受け取った
    *    JSONを描画前に解析して検知します。
    *  経路C: メインスレッド・ポーリング（フォールバック＋安全網）
+   *    - GET /collections/<対象>/products.json?limit=250（コレクション検知）
    *    - GET /products.json?limit=250（新着側の安全網）
    *    - GET /search/suggest.json（キーワードごと）
    *  高速経路: 学習済み候補だけを単品JSONで叩く
@@ -89,6 +93,8 @@
     useWorker: store.get('useWorker', true),
     useIntercept: store.get('useIntercept', true),
     useAll: store.get('useAll', true),
+    useCollection: store.get('useCollection', true),
+    collection: store.get('collection', ''),
     autoStart: store.get('autoStart', false),
     burstUntil: 0, burstTimer: null, pollInFlight: false, fastInFlight: 0,
     lastSuggestFastAt: 0, lastHeavyBurstAt: 0, lastFastStatusAt: 0,
@@ -98,6 +104,19 @@
     .map(x => ({ kw: String(x.kw || '').trim().toLowerCase(), qty: clampQty(x.qty) }))
     .filter(x => x.kw);
   const keywords = () => kwItems().map(x => x.kw);
+
+  // 対象コレクション: パネル指定（URL貼り付け可）> 開いているコレクションページ > 全商品(all)
+  function collectionHandle() {
+    const raw = String(state.collection || '').trim();
+    const fromUrl = raw.match(/\/collections\/([^/?#]+)/);
+    if (fromUrl) return decodeURIComponent(fromUrl[1]);
+    if (/^[a-z0-9][a-z0-9-_]*$/i.test(raw)) return raw;
+    const page = location.pathname.match(/^\/collections\/([^/?#]+)/);
+    if (page && page[1] !== 'all') return decodeURIComponent(page[1]);
+    return 'all';
+  }
+  const collectionUrl = () =>
+    ORIGIN + '/collections/' + encodeURIComponent(collectionHandle()) + '/products.json?limit=250';
   // 検索APIへの問い合わせは各欄の先頭語だけ（広く拾って候補学習し、絞り込みは一致判定側で行う）
   const suggestKeywords = () => [...new Set(keywords().map(k => k.split(/\s+/)[0]).filter(Boolean))];
 
@@ -180,6 +199,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 <label>キーワード検索欄（各欄に数量1〜10・空欄は無視）</label>
 <div id="ck-kws"></div>
 <button id="ck-kw-add" type="button">＋ キーワード検索欄を追加</button>
+<label>対象コレクション（空欄=全商品／開いてるコレクション）</label>
+<input type="text" id="ck-collection" placeholder="例: nuigurumi-mascot（URL貼り付け可）">
 <div class="row">
 <div><label>検知間隔 ms</label><input type="number" id="ck-interval" min="300" step="100"></div>
 <div><label>キーワード一致方式</label>
@@ -187,6 +208,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 </div>
 <label class="chk"><input type="checkbox" id="ck-worker"> 経路A: WorkerでAPIポーリング（推奨）</label>
 <label class="chk"><input type="checkbox" id="ck-intercept"> 経路B: サイトの内部API通信を傍受</label>
+<label class="chk"><input type="checkbox" id="ck-collection-on"> コレクションAPIで検知（/collections/…/products.json）</label>
 <label class="chk"><input type="checkbox" id="ck-all"> 全商品API(/products.json)も安全網で監視</label>
 <label class="chk"><input type="checkbox" id="ck-fallback"> 在庫・購入制限で弾かれたら数量を下げて確保を優先</label>
 <label class="chk"><input type="checkbox" id="ck-auto"> ページを開いたら自動で監視開始</label>
@@ -207,6 +229,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     const $ = id => panel.querySelector('#' + id);
     el = { kws: $('ck-kws'), kwAdd: $('ck-kw-add'), interval: $('ck-interval'), mode: $('ck-mode'),
       worker: $('ck-worker'), intercept: $('ck-intercept'), all: $('ck-all'),
+      collection: $('ck-collection'), collectionOn: $('ck-collection-on'),
       fallback: $('ck-fallback'), auto: $('ck-auto'), start: $('ck-start'),
       request: $('ck-request'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
 
@@ -239,12 +262,14 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       while (init.length < 2) init.push({ kw: '', qty: 1 });
       init.slice(0, 10).forEach(it => addKwRow(it.kw, it.qty));
     })();
+    el.collection.addEventListener('change', save); el.collection.addEventListener('input', save);
     el.kwAdd.addEventListener('click', () => { const inp = addKwRow('', 1); if (inp) inp.focus(); });
 
     el.interval.value = String(state.interval); el.mode.value = state.matchMode;
     el.worker.checked = !!state.useWorker; el.intercept.checked = !!state.useIntercept;
-    el.all.checked = !!state.useAll; el.fallback.checked = !!state.fallbackQty; el.auto.checked = !!state.autoStart;
-    [el.interval, el.mode, el.worker, el.intercept, el.all, el.fallback, el.auto]
+    el.all.checked = !!state.useAll; el.collectionOn.checked = !!state.useCollection;
+    el.collection.value = state.collection || ''; el.fallback.checked = !!state.fallbackQty; el.auto.checked = !!state.autoStart;
+    [el.interval, el.mode, el.worker, el.intercept, el.all, el.collectionOn, el.fallback, el.auto]
       .forEach(x => x.addEventListener('change', save));
     el.start.addEventListener('click', () => state.running ? (stop(), log('監視を停止しました')) : start());
 
@@ -337,7 +362,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (state.running) startBurst(60);
     });
 
-    log('準備完了 v1.2.1 by Muse。検知トリガーは内部APIのJSON応答のみです。');
+    log('準備完了 v1.3.0 by Muse。検知トリガーは内部APIのJSON応答のみです。');
     learnCurrentProductPage();
     if (state.autoStart) start();
   }
@@ -350,10 +375,12 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     }));
     state.interval = Math.max(300, parseInt(el.interval.value, 10) || 500);
     state.matchMode = el.mode.value; state.useWorker = el.worker.checked;
-    state.useIntercept = el.intercept.checked; state.useAll = el.all.checked;
+    state.useIntercept = el.intercept.checked; state.useAll = el.all.checked; state.useCollection = el.collectionOn.checked;
+    state.collection = el.collection.value.trim();
     state.fallbackQty = el.fallback.checked; state.autoStart = el.auto.checked;
     Object.entries({ kwItems: state.kwItems, interval: state.interval, matchMode: state.matchMode,
       useWorker: state.useWorker, useIntercept: state.useIntercept, useAll: state.useAll,
+      useCollection: state.useCollection, collection: state.collection,
       fallbackQty: state.fallbackQty, autoStart: state.autoStart })
       .forEach(([k, v]) => store.set(k, v));
     if (state.worker) postConfig();
@@ -647,6 +674,10 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.pollInFlight = true;
     try {
       const jobs = [];
+      if (state.useCollection) {
+        jobs.push(fetchJson(collectionUrl())
+          .then(d => handleApiProducts(d.products, source + ':collection:' + collectionHandle())).catch(() => {}));
+      }
       if (state.useAll) {
         jobs.push(fetchJson(ALL_PRODUCTS_URL)
           .then(d => handleApiProducts(d.products, source + ':all')).catch(() => {}));
@@ -685,7 +716,24 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       async function tick() {
         if (!cfg) return;
         try {
-          const jobs = (cfg.keywords || []).slice(0, 4).map(kw => {
+          const jobs = [];
+          if (cfg.collectionUrl) {
+            jobs.push(fetch(cfg.collectionUrl + '&_=' + Date.now(),
+              { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+              .then(r => {
+                if (r.status === 429 || r.status === 503) {
+                  const ra = parseInt(r.headers.get('Retry-After'), 10);
+                  backoff = ra > 0 ? Math.min(30000, ra * 1000) : Math.min(5000, (backoff || 1000) * 2);
+                  postMessage({ type: 'rate', ms: backoff });
+                  return null;
+                }
+                backoff = 0;
+                return r.ok ? r.json() : null;
+              })
+              .then(d => d && hit(d.products, '経路A:collection'))
+              .catch(() => {}));
+          }
+          jobs.push(...(cfg.keywords || []).slice(0, 4).map(kw => {
             const url = cfg.origin + '/search/suggest.json?q=' + encodeURIComponent(kw) +
               '&resources[type]=product&resources[limit]=10&resources[options][unavailable_products]=show&_=' + Date.now();
             return fetch(url, { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
@@ -701,7 +749,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
               })
               .then(d => d && hit(d.resources && d.resources.results && d.resources.results.products, '経路A:suggest'))
               .catch(() => {});
-          });
+          }));
           await Promise.allSettled(jobs); checks++;
           postMessage({ type: 'tick', checks });
         } catch (e) {}
@@ -714,7 +762,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       };`;
   }
   function workerCfg() {
-    return { origin: ORIGIN, interval: state.interval, keywords: suggestKeywords() };
+    return { origin: ORIGIN, interval: state.interval, keywords: suggestKeywords(),
+      collectionUrl: state.useCollection ? collectionUrl() : null };
   }
   function postConfig() {
     if (state.worker) state.worker.postMessage({ type: 'config', cfg: workerCfg() });
@@ -795,7 +844,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     if (el.dot) el.dot.classList.add('on');
     if (el.start) { el.start.textContent = '■ 監視ストップ'; el.start.classList.add('stop'); }
     log('監視開始［APIのみ］' + kwItems().map(x => x.kw + '×' + x.qty + '個').join(' / ') +
-      '（' + (state.matchMode === 'any' ? 'いずれかを含む' : 'すべてを含む') + '）/ 間隔' + state.interval + 'ms / 候補' + state.candidates.size + '件');
+      '（' + (state.matchMode === 'any' ? 'いずれかを含む' : 'すべてを含む') + '）/ コレクション: ' + (state.useCollection ? collectionHandle() : 'OFF') +
+      ' / 間隔' + state.interval + 'ms / 候補' + state.candidates.size + '件');
     injectInterceptor();
     startWorker();
     fetch('/cart.js?_ck=warm', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
