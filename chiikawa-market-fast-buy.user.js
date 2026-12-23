@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.2
+// @version      1.3.3
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.2
+ *   Version: 1.3.3
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,9 +59,9 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.3.2'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.3.3'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
-  const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250';
+  const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
   const CHECKOUT_URL = '/checkout';
   const MAX_QTY = 10;
@@ -99,6 +99,7 @@
     autoStart: store.get('autoStart', false),
     burstUntil: 0, burstTimer: null, pollInFlight: false, fastInFlight: 0,
     lastSuggestFastAt: 0, lastHeavyBurstAt: 0, lastFastStatusAt: 0,
+    suggestPrefix: undefined, deepScanSig: '', deepScanning: false, scanPage: 2,
   };
 
   const kwItems = () => (state.kwItems || [])
@@ -117,7 +118,7 @@
     return 'all';
   }
   const collectionUrl = () =>
-    ORIGIN + '/collections/' + encodeURIComponent(collectionHandle()) + '/products.json?limit=250';
+    ORIGIN + '/collections/' + encodeURIComponent(collectionHandle()) + '/products.json?limit=250&sort_by=created-descending';
   // 検索APIへの問い合わせ: 欄全体＋各語（長い語ほど特定しやすいので優先）。最大4件
   const suggestKeywords = () => {
     const qs = [];
@@ -378,6 +379,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       const wasRunning = state.running;
       if (!wasRunning) state.running = true; // 1回チェックでも検知→投入まで進める
       await pollOnce('手動');
+      await deepScan('手動');
       void fastPollOnce();
       if (!wasRunning && !state.buying) state.running = false;
     });
@@ -388,7 +390,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       log('🚀 リクエスト購入: ' + items.map(x => x.kw + '×' + x.qty + '個').join(' / ') +
         '（' + (state.matchMode === 'any' ? 'いずれかを含む' : 'すべてを含む') + '）検知次第カート投入→決済画面へ。支払いは手動です');
       if (!state.running) start();
-      if (state.running) startBurst(60);
+      if (state.running) { startBurst(60); void deepScan('リクエスト'); }
     });
 
     log('準備完了 v' + VERSION + ' by Muse。検知トリガーは内部APIのJSON応答のみです。');
@@ -527,12 +529,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
             })
             .catch(() => {})));
       } else {
-        await Promise.allSettled(suggestKeywords().slice(0, 4).map(kw =>
-          fetch(suggestUrl(kw), { cache: 'no-store', credentials: 'same-origin' })
-            .then(r => {
-              if (r.status === 429 || r.status === 503) { noteRateLimit(r); throw new Error('rate'); }
-              return r.ok ? r.json() : null;
-            })
+        await Promise.allSettled(suggestKeywords().map(kw =>
+          fetchSuggest(kw)
             .then(d => d && handleApiProducts(d.resources && d.resources.results && d.resources.results.products, '高速:suggest'))
             .catch(() => {})));
       }
@@ -548,9 +546,30 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     } finally { state.fastInFlight--; }
   }
 
-  function suggestUrl(kw) {
-    return ORIGIN + '/search/suggest.json?q=' + encodeURIComponent(kw) +
+  function suggestUrl(kw, prefix) {
+    return ORIGIN + (prefix || '') + '/search/suggest.json?q=' + encodeURIComponent(kw) +
       '&resources[type]=product&resources[limit]=10&resources[options][unavailable_products]=show&_ck=poll';
+  }
+  // 検索APIは店舗の言語が非対応だと417を返す。その場合は/enを試し、両方駄目なら今後使わない
+  async function fetchSuggest(kw) {
+    if (state.suggestPrefix === null) return null;
+    const prefixes = state.suggestPrefix === undefined ? ['', '/en'] : [state.suggestPrefix];
+    for (const prefix of prefixes) {
+      const r = await fetch(suggestUrl(kw, prefix), { cache: 'no-store', credentials: 'same-origin' });
+      if (r.status === 429 || r.status === 503) { noteRateLimit(r); throw new Error('HTTP ' + r.status); }
+      if (r.status === 417) continue;
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (state.suggestPrefix === undefined) {
+        state.suggestPrefix = prefix;
+        log('検索API: ' + (prefix || '通常') + ' で利用可能です');
+        postConfig();
+      }
+      return r.json();
+    }
+    state.suggestPrefix = null;
+    log('⚠ 検索APIはこの店舗の言語では使えないため停止します（全件スキャン＋コレクションで検知します）');
+    postConfig();
+    return null;
   }
   function noteRateLimit(r) {
     const ra = parseInt(r.headers && r.headers.get && r.headers.get('Retry-After'), 10);
@@ -700,6 +719,38 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.burstTimer = null;
   }
 
+  // ---------- 全件スキャン: 先頭250件に入っていない商品も候補学習する ----------
+  async function deepScan(reason) {
+    const sig = keywords().join('|') + '@' + collectionHandle();
+    if (state.deepScanning || state.buying) return;
+    if (state.deepScanSig === sig && state.candidates.size) return; // 同じ条件で学習済み
+    state.deepScanning = true;
+    const base = (state.useCollection && collectionHandle() !== 'all') ? collectionUrl() : ALL_PRODUCTS_URL;
+    let total = 0, matched = 0, page = 0;
+    log('🔎 全件スキャン開始（' + reason + '）: キーワードに一致する商品を探します…');
+    try {
+      for (page = 1; page <= 40; page++) {
+        if (!state.running || state.buying) break;
+        const d = await fetchJson(base + '&page=' + page);
+        const products = (d && d.products) || [];
+        if (!products.length) { page--; break; }
+        total += products.length;
+        const st = handleApiProducts(products, '全件スキャンp' + page);
+        matched += st.matched;
+        if (matched > 0 || state.buying) break;
+        if (products.length < 250) break; // 最終ページ
+      }
+    } catch (e) {
+      log('⚠ 全件スキャン中断: ' + e.message);
+    } finally {
+      state.deepScanning = false;
+      if (matched > 0) state.deepScanSig = sig;
+      log('🔎 全件スキャン終了: ' + Math.max(page, 1) + 'ページ / 合計' + total + '件 / 一致' + matched +
+        '件 / 候補' + state.candidates.size + '件' +
+        (matched ? '（候補を単品APIで高速監視します）' : '（一致なし。キーワードか対象コレクションを確認してください）'));
+    }
+  }
+
   // ---------- 経路C: メインスレッドAPIポーリング ----------
   async function fetchJson(url) {
     const r = await fetch(url + (url.includes('?') ? '&' : '?') + '_ck=poll&_=' + Date.now(),
@@ -717,23 +768,29 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       const job = (name, promise) => jobs.push(promise
         .then(st => { diag.push(name + ' ' + (st ? st.total : 0) + '件/一致' + (st ? st.matched : 0)); })
         .catch(e => { diag.push(name + ' エラー(' + e.message + ')'); }));
-      if (state.useCollection) {
-        job('コレクション(' + collectionHandle() + ')', fetchJson(collectionUrl())
-          .then(d => handleApiProducts(d.products, source + ':collection:' + collectionHandle())));
+      const handle = collectionHandle();
+      if (state.useCollection && (handle !== 'all' || !state.useAll)) {
+        job('コレクション(' + handle + ')', fetchJson(collectionUrl())
+          .then(d => handleApiProducts(d.products, source + ':collection:' + handle)));
       }
       if (state.useAll) {
         job('全商品', fetchJson(ALL_PRODUCTS_URL)
           .then(d => handleApiProducts(d.products, source + ':all')));
+        // 候補がまだ無い間は、2ページ目以降も1ページずつ巡回して全カタログをカバーする
+        if (!state.candidates.size && !state.deepScanning) {
+          const page = state.scanPage;
+          state.scanPage = page >= 20 ? 2 : page + 1;
+          job('巡回p' + page, fetchJson(ALL_PRODUCTS_URL + '&page=' + page)
+            .then(d => handleApiProducts(d.products, source + ':scan-p' + page)));
+        }
       }
-      for (const kw of suggestKeywords()) {
-        job('検索「' + kw + '」', fetch(suggestUrl(kw), { cache: 'no-store', credentials: 'same-origin' })
-          .then(r => {
-            if (r.status === 429 || r.status === 503) { noteRateLimit(r); throw new Error('HTTP ' + r.status); }
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
-          .then(d => handleApiProducts(
-            d.resources && d.resources.results && d.resources.results.products, source + ':suggest')));
+      if (state.suggestPrefix !== null) {
+        for (const kw of suggestKeywords()) {
+          job('検索「' + kw + '」', fetchSuggest(kw)
+            .then(d => d ? handleApiProducts(
+              d.resources && d.resources.results && d.resources.results.products, source + ':suggest')
+              : { total: 0, matched: 0 }));
+        }
       }
       await Promise.allSettled(jobs);
       state.checks++;
@@ -781,8 +838,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
               .then(d => d && hit(d.products, '経路A:collection'))
               .catch(() => {}));
           }
-          jobs.push(...(cfg.keywords || []).slice(0, 4).map(kw => {
-            const url = cfg.origin + '/search/suggest.json?q=' + encodeURIComponent(kw) +
+          jobs.push(...(cfg.suggestPrefix == null ? [] : (cfg.keywords || []).slice(0, 4)).map(kw => {
+            const url = cfg.origin + cfg.suggestPrefix + '/search/suggest.json?q=' + encodeURIComponent(kw) +
               '&resources[type]=product&resources[limit]=10&resources[options][unavailable_products]=show&_=' + Date.now();
             return fetch(url, { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
               .then(r => {
@@ -811,6 +868,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   }
   function workerCfg() {
     return { origin: ORIGIN, interval: state.interval, keywords: suggestKeywords(),
+      suggestPrefix: state.suggestPrefix === undefined ? null : state.suggestPrefix,
       collectionUrl: state.useCollection ? collectionUrl() : null };
   }
   function postConfig() {
@@ -898,6 +956,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     startWorker();
     fetch('/cart.js?_ck=warm', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
     void loop();
+    void deepScan('監視開始');
   }
   function stop() {
     stopBurst();
