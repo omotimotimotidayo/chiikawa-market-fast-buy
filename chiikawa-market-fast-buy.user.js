@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.3.0
+// @version      1.3.1
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.3.0
+ *   Version: 1.3.1
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -117,19 +117,46 @@
   }
   const collectionUrl = () =>
     ORIGIN + '/collections/' + encodeURIComponent(collectionHandle()) + '/products.json?limit=250';
-  // 検索APIへの問い合わせは各欄の先頭語だけ（広く拾って候補学習し、絞り込みは一致判定側で行う）
-  const suggestKeywords = () => [...new Set(keywords().map(k => k.split(/\s+/)[0]).filter(Boolean))];
+  // 検索APIへの問い合わせ: 欄全体＋各語（長い語ほど特定しやすいので優先）。最大4件
+  const suggestKeywords = () => {
+    const qs = [];
+    for (const k of keywords()) {
+      qs.push(k);
+      for (const tok of k.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length)) qs.push(tok);
+    }
+    return [...new Set(qs.filter(Boolean))].slice(0, 4);
+  };
 
   // キーワード一致判定。戻り値 {qty, kw} / 不一致は null。
   // バリアント名（例: トレーディング系のキャラ名）も検索対象に含める。
+  // 表記ゆれ吸収: 全角半角・カタカナ→ひらがな・空白と記号を除去して比較する
+  // （例: キーワード「ヘアバンドモモンガ」が「ふわふわヘアバンド（モモンガ）」に一致）
+  const norm = (t) => String(t || '').normalize('NFKC').toLowerCase()
+    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[\s\u3000・,、。．.\-ー―_/\\|()（）\[\]【】「」『』:：;；!！?？~〜+＋&＆'’"”]/g, '');
+  const hayCache = new Map();
+  function hayOf(p) {
+    const key = p.id || p.handle || p.title;
+    const hit = hayCache.get(key);
+    if (hit && hit.title === p.title) return hit.hay;
+    const variantTitles = (p.variants || []).map(v => v.title || '').join(' ');
+    const hay = norm([p.title || '', p.handle || '',
+      (Array.isArray(p.tags) ? p.tags.join(' ') : (p.tags || '')),
+      p.vendor || '', p.product_type || '', variantTitles].join(' '));
+    if (hayCache.size > 600) hayCache.clear();
+    hayCache.set(key, { title: p.title, hay });
+    return hay;
+  }
   function matchInfo(p) {
     const items = kwItems();
     if (!items.length || !p) return null; // キーワード未入力では何も買わない（誤購入防止）
-    const variantTitles = (p.variants || []).map(v => v.title || '').join(' ');
-    const hay = [p.title || '', p.handle || '', (Array.isArray(p.tags) ? p.tags.join(' ') : (p.tags || '')),
-      p.vendor || '', p.product_type || '', variantTitles].join(' ').toLowerCase();
-    // 欄内はスペース区切りで複数語OK（全語を含む商品に一致。商品名側のスペース有無は不問）
-    const fieldHit = (kw) => kw.split(/\s+/).filter(Boolean).every(tok => hay.includes(tok));
+    const hay = hayOf(p);
+    // 欄内はスペース区切りで複数語OK（全語を含む商品に一致）。スペース無しで繋げた形も試す
+    const fieldHit = (kw) => {
+      const toks = kw.split(/\s+/).filter(Boolean).map(norm).filter(Boolean);
+      if (!toks.length) return false;
+      return toks.every(tok => hay.includes(tok)) || hay.includes(toks.join(''));
+    };
     if (state.matchMode === 'any') {
       const hit = items.find(x => fieldHit(x.kw));
       return hit ? { qty: hit.qty, kw: hit.kw } : null;
@@ -144,7 +171,7 @@
     if (!avail.length) return null;
     if (kw) {
       const toks = kw.split(/\s+/).filter(Boolean);
-      const byTitle = avail.find(v => toks.some(tok => String(v.title || '').toLowerCase().includes(tok)));
+      const byTitle = avail.find(v => toks.some(tok => norm(v.title).includes(norm(tok))));
       if (byTitle) return byTitle;
     }
     return avail[0];
@@ -362,7 +389,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (state.running) startBurst(60);
     });
 
-    log('準備完了 v1.3.0 by Muse。検知トリガーは内部APIのJSON応答のみです。');
+    log('準備完了 v1.3.1 by Muse。検知トリガーは内部APIのJSON応答のみです。');
     learnCurrentProductPage();
     if (state.autoStart) start();
   }
@@ -426,21 +453,31 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   }
 
   // ---------- 共通: API商品リストを受けて検知判定 ----------
+  const noStockLogAt = new Map(); // 一致したが在庫なし、のログ抑制（商品ごと60秒に1回）
   function handleApiProducts(products, source) {
-    if (!state.running || state.buying || !Array.isArray(products)) return;
+    const stats = { total: Array.isArray(products) ? products.length : 0, matched: 0, inStock: 0 };
+    if (!state.running || state.buying || !Array.isArray(products)) return stats;
     for (const p of products) {
       if (!p || state.seen.has(p.id)) continue;
       const info = matchInfo(p);
       if (!info) continue;
+      stats.matched++;
       learnCandidate(p);
       const variant = chooseVariant(p, info.kw);
-      if (variant) { void buy(p, variant, source, info.qty); return; }
+      if (variant) { stats.inStock++; void buy(p, variant, source, info.qty); return stats; }
       // suggest等でバリアント情報が無いが在庫あり表示のものは、商品JSONで即解決
       if (!(p.variants || []).length && p.handle && p.available !== false) {
+        stats.inStock++;
         void resolveAndBuy(p, source, info);
-        return;
+        return stats;
+      }
+      const key = p.handle || p.id;
+      if (Date.now() - (noStockLogAt.get(key) || 0) > 60000) {
+        noStockLogAt.set(key, Date.now());
+        log('🔍 キーワード一致（在庫なし・監視継続）: ' + (p.title || key) + '［' + source + '］');
       }
     }
+    return stats;
   }
   async function resolveAndBuy(p, source, info) {
     if (state.buying) return;
@@ -674,26 +711,35 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.pollInFlight = true;
     try {
       const jobs = [];
+      const diag = [];
+      const job = (name, promise) => jobs.push(promise
+        .then(st => { diag.push(name + ' ' + (st ? st.total : 0) + '件/一致' + (st ? st.matched : 0)); })
+        .catch(e => { diag.push(name + ' エラー(' + e.message + ')'); }));
       if (state.useCollection) {
-        jobs.push(fetchJson(collectionUrl())
-          .then(d => handleApiProducts(d.products, source + ':collection:' + collectionHandle())).catch(() => {}));
+        job('コレクション(' + collectionHandle() + ')', fetchJson(collectionUrl())
+          .then(d => handleApiProducts(d.products, source + ':collection:' + collectionHandle())));
       }
       if (state.useAll) {
-        jobs.push(fetchJson(ALL_PRODUCTS_URL)
-          .then(d => handleApiProducts(d.products, source + ':all')).catch(() => {}));
+        job('全商品', fetchJson(ALL_PRODUCTS_URL)
+          .then(d => handleApiProducts(d.products, source + ':all')));
       }
-      for (const kw of suggestKeywords().slice(0, 4)) {
-        jobs.push(fetch(suggestUrl(kw), { cache: 'no-store', credentials: 'same-origin' })
+      for (const kw of suggestKeywords()) {
+        job('検索「' + kw + '」', fetch(suggestUrl(kw), { cache: 'no-store', credentials: 'same-origin' })
           .then(r => {
-            if (r.status === 429 || r.status === 503) { noteRateLimit(r); return null; }
-            return r.ok ? r.json() : null;
+            if (r.status === 429 || r.status === 503) { noteRateLimit(r); throw new Error('HTTP ' + r.status); }
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
           })
-          .then(d => d && handleApiProducts(
-            d.resources && d.resources.results && d.resources.results.products, source + ':suggest'))
-          .catch(() => {}));
+          .then(d => handleApiProducts(
+            d.resources && d.resources.results && d.resources.results.products, source + ':suggest')));
       }
       await Promise.allSettled(jobs);
       state.checks++;
+      // 手動チェック・初回・20回ごとに、どこを何件見て何件一致したかログに出す
+      if (source === '手動' || state.checks === 1 || state.checks % 20 === 0) {
+        log('📡 検知状況: ' + diag.join(' / ') +
+          '（キーワード: ' + keywords().join('、') + '）');
+      }
       if (el.status && state.running) {
         el.status.textContent = 'API監視中… ' + state.checks + '回 / 一致なし / 候補' + state.candidates.size + '件';
       }
