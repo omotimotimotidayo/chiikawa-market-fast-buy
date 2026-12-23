@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.4.0
+// @version      1.5.0
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.4.0
+ *   Version: 1.5.0
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,7 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.4.0'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.5.0'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
@@ -189,7 +189,7 @@
     panel.id = 'ck-panel';
     panel.innerHTML = `
 <style>
-#ck-panel{position:fixed;right:10px;bottom:10px;z-index:999999;width:min(320px,calc(100vw - 20px));
+#ck-panel{position:fixed;right:10px;bottom:10px;z-index:999999;width:min(580px,calc(100vw - 16px));
 max-height:calc(100dvh - 20px);overflow-y:auto;overscroll-behavior:contain;background:#fff5f7;color:#4a2c35;
 border:2px solid #f7b8c4;border-radius:16px;padding:10px;font:12px/1.45 system-ui,sans-serif;
 box-shadow:0 8px 30px rgba(190,90,115,.35);box-sizing:border-box}
@@ -210,9 +210,13 @@ border-radius:9px;border:1px solid #f0c3cd;background:#fff;color:#4a2c35;font-si
 .ck-kw-qty{width:72px!important;flex:0 0 72px}
 .ck-kw-del{width:36px!important;flex:0 0 36px;background:#f3dbe1;color:#7a3b4c;padding:4px 0!important}
 #ck-status{margin-top:7px;font-size:11px;color:#8a5a68;min-height:16px;word-break:break-all}
-#ck-log{margin-top:6px;height:76px;overflow:auto;background:#fff;border:1px solid #f3dbe1;border-radius:9px;
+#ck-log{margin-top:6px;height:64px;overflow:auto;background:#fff;border:1px solid #f3dbe1;border-radius:9px;
 padding:6px;font-size:11px;white-space:pre-wrap;word-break:break-all}
-#ck-panel .chk{display:flex;align-items:center;gap:6px;margin-top:6px;color:#4a2c35;font-size:12px;font-weight:400}
+#ck-panel .chk{display:inline-flex;align-items:center;gap:6px;margin-top:6px;color:#4a2c35;font-size:12px;font-weight:400;
+width:calc(50% - 4px);vertical-align:top}
+#ck-start,#ck-schedule-btn,#ck-request,#ck-once{width:calc(50% - 4px)!important;display:inline-block;vertical-align:top}
+#ck-schedule{width:150px!important;display:inline-block}
+#ck-panel .ck-sched-label{display:inline-block;margin-right:8px}
 #ck-panel .ck-head{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:grab;
 position:sticky;top:-10px;background:#fff5f7;z-index:2;padding:4px 0;touch-action:none;
 user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
@@ -246,7 +250,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 <label class="chk"><input type="checkbox" id="ck-clear"> 検知したら先にカート内を全削除してから投入</label>
 <label class="chk"><input type="checkbox" id="ck-fallback"> 在庫・購入制限で弾かれたら数量を下げて確保を優先</label>
 <label class="chk"><input type="checkbox" id="ck-auto"> ページを開いたら自動で監視開始</label>
-<label>予約時刻（時間指定・例 11:00）</label>
+<label class="ck-sched-label">予約時刻（時間指定・例 11:00）</label>
 <input type="text" id="ck-schedule" inputmode="numeric" placeholder="11:00">
 <button id="ck-start" type="button">▶ 今すぐ検知スタート</button>
 <button id="ck-schedule-btn" type="button">⏰ 予約検知（指定時刻に自動開始）</button>
@@ -739,8 +743,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     const dur = (seconds || 60) * 1000;
     const wasActive = state.burstUntil > Date.now();
     state.burstUntil = Date.now() + dur;
-    if (wasActive) { log('🚀 バーストモード延長（残り60秒）'); return; }
-    log('🚀 バーストモード開始: 60秒間・候補の単品APIを100ms間隔で連続チェックします（候補' +
+    if (wasActive) { log('🚀 バーストモード延長（残り' + (seconds || 60) + '秒）'); return; }
+    log('🚀 バーストモード開始: ' + (seconds || 60) + '秒間・候補の単品APIを100ms間隔で連続チェックします（候補' +
       state.candidates.size + '件' + (state.candidates.size ? '' : '・候補なしのため検索APIで探索します') + '）');
     fetch('/cart.js?_ck=warm', { cache: 'no-store', credentials: 'same-origin' }).catch(() => {});
     void fastPollOnce();
@@ -1097,12 +1101,20 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (remain <= 0) {
         const at = state.armedTarget;
         disarmSchedule();
-        log('⏰ 予約時刻になりました（' + new Date(at).toLocaleTimeString('ja-JP') + '）。検知・投入を開始します');
+        log('⏰ 予約時刻になりました（' + new Date(at).toLocaleTimeString('ja-JP') +
+          '）。在庫がなければそのまま3分間継続して検知します');
         beep();
         if (!state.running) start();
-        startBurst(60);
+        startBurst(180);
         void pollOnce('予約時刻');
         void deepScan('予約時刻');
+        // 3分経っても買えていなければ予約検知を終了する
+        state.scheduleStopTimer = setTimeout(() => {
+          if (state.running && !state.buying) {
+            stop();
+            log('⏰ 予約時刻から3分経過。在庫がなかったため予約検知を終了しました（続けたい場合は今すぐ検知を押してください）');
+          }
+        }, 180000);
         return;
       }
       if (el.status) el.status.textContent = '⏰ 予約検知 待機中… あと' + fmtRemain(remain) + ' / 候補' + state.candidates.size + '件';
@@ -1131,6 +1143,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     void deepScan('監視開始');
   }
   function stop() {
+    if (state.scheduleStopTimer) { clearTimeout(state.scheduleStopTimer); state.scheduleStopTimer = null; }
     disarmSchedule();
     stopBurst();
     state.running = false;
