@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ちいかわマーケット 内部API最速検知＆自動カート投入
 // @namespace    https://chiikawamarket.jp/
-// @version      1.5.1
+// @version      1.6.0
 // @description  開閉式・ドラッグ移動式パネル（キーワード検索欄2つ〜・各欄数量1〜10）。Shopify内部APIだけで最速検知し、バックグラウンドでカート投入して決済画面へ移行します。決済画面の支払いは手動です（自動支払いはしません）。
 // @author       Muse
 // @updateURL    https://raw.githubusercontent.com/omotimotimotidayo/chiikawa-market-fast-buy/main/chiikawa-market-fast-buy.meta.js
@@ -17,7 +17,7 @@
  * 署名 / Signature
  *   Script : ちいかわマーケット 内部API最速検知＆自動カート投入
  *   Author : Muse（山村さん専用に作成）
- *   Version: 1.5.1
+ *   Version: 1.6.0
  *   更新   : @updateURL / @downloadURL を設定すると
  *            Tampermonkeyが自動でアップデート確認します。
  *            設定は release.py で行います（README-UPDATE.md参照）。
@@ -59,7 +59,7 @@
    * 429 / 503 時は自動バックオフ（Retry-After尊重・最大30秒）。
    * ============================================================ */
 
-  const VERSION = '1.5.1'; // パネル上部に表示。release.pyが@versionと同期
+  const VERSION = '1.6.0'; // パネル上部に表示。release.pyが@versionと同期
   const ORIGIN = location.origin;
   const ALL_PRODUCTS_URL = ORIGIN + '/products.json?limit=250&sort_by=created-descending';
   const CART_ADD_URL = '/cart/add.js';
@@ -102,6 +102,8 @@
     lastSuggestFastAt: 0, lastHeavyBurstAt: 0, lastFastStatusAt: 0,
     suggestPrefix: undefined, deepScanSig: '', deepScanning: false, scanPage: 2,
     scheduleTime: store.get('scheduleTime', '11:00'), armedTarget: 0, buyNotBefore: 0, armTimer: null,
+    excludeKw: store.get('excludeKw', ''), maxPrice: parseInt(store.get('maxPrice', 0), 10) || 0,
+    boughtKws: new Set(), batchTimer: null, batchCleared: false,
   };
 
   const kwItems = () => (state.kwItems || [])
@@ -155,6 +157,9 @@
     const items = kwItems();
     if (!items.length || !p) return null; // キーワード未入力では何も買わない（誤購入防止）
     const hay = hayOf(p);
+    // 除外キーワードを含む商品は買わない（セット品・別キャラ等の誤購入防止）
+    const exToks = String(state.excludeKw || '').split(/\s+/).filter(Boolean).map(norm).filter(Boolean);
+    if (exToks.some(t => hay.includes(t))) return null;
     // 欄内はスペース区切りで複数語OK（全語を含む商品に一致）。スペース無しで繋げた形も試す
     const fieldHit = (kw) => {
       const toks = kw.split(/\s+/).filter(Boolean).map(norm).filter(Boolean);
@@ -162,7 +167,8 @@
       return toks.every(tok => hay.includes(tok)) || hay.includes(toks.join(''));
     };
     if (state.matchMode === 'any') {
-      const hit = items.find(x => fieldHit(x.kw));
+      // 複数欄まとめて投入: まだ買えていない欄の一致を優先する
+      const hit = items.find(x => !state.boughtKws.has(x.kw) && fieldHit(x.kw)) || items.find(x => fieldHit(x.kw));
       return hit ? { qty: hit.qty, kw: hit.kw } : null;
     }
     return items.every(x => fieldHit(x.kw)) ? { qty: items[0].qty, kw: items[0].kw } : null;
@@ -170,8 +176,14 @@
 
   // 在庫ありバリアントの選択。キーワードがバリアント名に含まれるものを優先
   // （例: キーワード「モモンガ」で全8種トレーディングのモモンガ枠を取る）。
+  // products.jsonの価格は文字列（円）、単品.jsの価格は数値（銭単位）で来る
+  const priceYen = (v) => {
+    if (!v || v.price == null) return null;
+    return typeof v.price === 'string' ? parseFloat(v.price) : v.price / 100;
+  };
   function chooseVariant(p, kw) {
-    const avail = (p.variants || []).filter(v => v.available === true && v.id);
+    let avail = (p.variants || []).filter(v => v.available === true && v.id);
+    if (state.maxPrice > 0) avail = avail.filter(v => { const y = priceYen(v); return y == null || y <= state.maxPrice; });
     if (!avail.length) return null;
     if (kw) {
       const toks = kw.split(/\s+/).filter(Boolean);
@@ -241,6 +253,10 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 <label>対象コレクション（空欄=全商品／開いてるコレクション）</label>
 <input type="text" id="ck-collection" placeholder="例: nuigurumi-mascot（URL貼り付け可）">
 <div class="row">
+<div><label>除外キーワード（任意）</label><input type="text" id="ck-exclude" placeholder="例: セット 再販"></div>
+<div><label>価格上限 円（0=無制限）</label><input type="number" id="ck-maxprice" min="0" step="100" inputmode="numeric"></div>
+</div>
+<div class="row">
 <div><label>検知間隔 ms</label><input type="number" id="ck-interval" min="300" step="100"></div>
 <div><label>キーワード一致方式</label>
 <select id="ck-mode"><option value="any">いずれかを含む</option><option value="all">すべてを含む</option></select></div>
@@ -278,7 +294,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       worker: $('ck-worker'), intercept: $('ck-intercept'), all: $('ck-all'),
       collection: $('ck-collection'), collectionOn: $('ck-collection-on'),
       fallback: $('ck-fallback'), clear: $('ck-clear'), auto: $('ck-auto'), start: $('ck-start'),
-      request: $('ck-request'), schedule: $('ck-schedule'), scheduleBtn: $('ck-schedule-btn'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
+      request: $('ck-request'), exclude: $('ck-exclude'), maxPrice: $('ck-maxprice'), schedule: $('ck-schedule'), scheduleBtn: $('ck-schedule-btn'), status: $('ck-status'), log: $('ck-log'), dot: $('ck-dot') };
 
     // キーワード検索欄: デフォルト2欄・＋ボタンで追加（最大10欄）・×で削除（最低2欄は残す）
     const addKwRow = (value, qty) => {
@@ -311,12 +327,14 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     })();
     el.collection.addEventListener('change', save); el.collection.addEventListener('input', save);
     el.schedule.addEventListener('change', save); el.schedule.addEventListener('input', save);
+    el.exclude.addEventListener('change', save); el.exclude.addEventListener('input', save);
+    el.maxPrice.addEventListener('change', save); el.maxPrice.addEventListener('input', save);
     el.kwAdd.addEventListener('click', () => { const inp = addKwRow('', 1); if (inp) inp.focus(); });
 
     el.interval.value = String(state.interval); el.mode.value = state.matchMode;
     el.worker.checked = !!state.useWorker; el.intercept.checked = !!state.useIntercept;
     el.all.checked = !!state.useAll; el.collectionOn.checked = !!state.useCollection;
-    el.collection.value = state.collection || ''; el.schedule.value = state.scheduleTime || '11:00'; el.fallback.checked = !!state.fallbackQty; el.clear.checked = !!state.clearCartFirst; el.auto.checked = !!state.autoStart;
+    el.collection.value = state.collection || ''; el.schedule.value = state.scheduleTime || '11:00'; el.exclude.value = state.excludeKw || ''; el.maxPrice.value = String(state.maxPrice || 0); el.fallback.checked = !!state.fallbackQty; el.clear.checked = !!state.clearCartFirst; el.auto.checked = !!state.autoStart;
     [el.interval, el.mode, el.worker, el.intercept, el.all, el.collectionOn, el.fallback, el.clear, el.auto]
       .forEach(x => x.addEventListener('change', save));
     el.start.addEventListener('click', () => {
@@ -439,10 +457,12 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     state.matchMode = el.mode.value; state.useWorker = el.worker.checked;
     state.useIntercept = el.intercept.checked; state.useAll = el.all.checked; state.useCollection = el.collectionOn.checked;
     state.collection = el.collection.value.trim(); state.scheduleTime = el.schedule.value.trim();
+    state.excludeKw = el.exclude.value.trim(); state.maxPrice = Math.max(0, parseInt(el.maxPrice.value, 10) || 0);
     state.fallbackQty = el.fallback.checked; state.clearCartFirst = el.clear.checked; state.autoStart = el.auto.checked;
     Object.entries({ kwItems: state.kwItems, interval: state.interval, matchMode: state.matchMode,
       useWorker: state.useWorker, useIntercept: state.useIntercept, useAll: state.useAll,
       useCollection: state.useCollection, collection: state.collection, scheduleTime: state.scheduleTime,
+      excludeKw: state.excludeKw, maxPrice: state.maxPrice,
       fallbackQty: state.fallbackQty, clearCartFirst: state.clearCartFirst, autoStart: state.autoStart })
       .forEach(([k, v]) => store.set(k, v));
     if (state.worker) postConfig();
@@ -499,6 +519,15 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       stats.matched++;
       learnCandidate(p);
       const variant = chooseVariant(p, info.kw);
+      if (!variant && state.maxPrice > 0 &&
+          (p.variants || []).some(v => v.available === true && priceYen(v) > state.maxPrice)) {
+        const pk = 'price:' + (p.handle || p.id);
+        if (Date.now() - (noStockLogAt.get(pk) || 0) > 60000) {
+          noStockLogAt.set(pk, Date.now());
+          log('💴 一致したが価格上限（' + state.maxPrice + '円）を超えるため買いません: ' + (p.title || p.handle));
+        }
+        continue;
+      }
       if (variant) {
         stats.inStock++;
         if (Date.now() < state.buyNotBefore) {
@@ -509,7 +538,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
           }
           return stats;
         }
-        void buy(p, variant, source, info.qty); return stats;
+        void buy(p, variant, source, info.qty, info.kw); return stats;
       }
       // suggest等でバリアント情報が無いが在庫あり表示のものは、商品JSONで即解決
       if (!(p.variants || []).length && p.handle && p.available !== false) {
@@ -533,7 +562,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       if (!r.ok) return;
       const full = await r.json();
       const variant = chooseVariant(full, info.kw);
-      if (variant) void buy(full, variant, source + ':解決', info.qty);
+      if (variant) void buy(full, variant, source + ':解決', info.qty, info.kw);
     } catch (_) {}
   }
 
@@ -567,7 +596,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
                 return;
               }
               const variant = chooseVariant(full, info.kw);
-              if (variant) void buy(full, variant, '高速:単品', info.qty);
+              if (variant) void buy(full, variant, '高速:単品', info.qty, info.kw);
             })
             .catch(() => {})));
       } else {
@@ -649,14 +678,20 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   const cartQtyOf = (cart, variantId) =>
     (cart.items || []).filter(i => i.variant_id === variantId).reduce((a, i) => a + i.quantity, 0);
 
-  async function buy(product, variant, source, wantQty) {
+  function goCheckout(reason) {
+    if (state.batchTimer) { clearTimeout(state.batchTimer); state.batchTimer = null; }
+    stopBurst(); stopWorker(); state.running = false;
+    if (el.dot) el.dot.classList.remove('on');
+    log('決済画面へ移動します' + (reason ? '（' + reason + '）' : '') + '。支払いは手動でお願いします');
+    location.assign(CHECKOUT_URL);
+  }
+  async function buy(product, variant, source, wantQty, kw) {
     wantQty = clampQty(wantQty);
     if (state.buying) return;
     if (Date.now() < state.buyNotBefore) return; // 予約時刻までは候補学習のみ
     if (!acquireLock(variant.id)) { log('🔒 他タブが同じ商品を投入中。二重投入を防止しました'); return; }
     state.buying = true; state.seen.add(product.id);
-    stopBurst(); stopWorker(); state.running = false;
-    if (el.dot) el.dot.classList.remove('on');
+    // 監視は止めない（複数欄の残りをそのまま探し続ける）。停止は決済移動時
     let navigated = false;
     try {
       log('🎯 API検知［' + source + '］: ' + product.title +
@@ -665,7 +700,9 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       beep();
 
       // 検知したら先にカート内を全削除（古い商品が残ったまま決済に行かないように）
-      if (state.clearCartFirst) {
+      // 複数欄まとめて投入の2つ目以降では消さない
+      if (state.clearCartFirst && !state.batchCleared) {
+        state.batchCleared = true;
         try {
           const cr = await fetch('/cart/clear.js', { method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: '{}' });
@@ -735,9 +772,24 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
         } catch (e) { log('投入後照合に失敗: ' + e.message); }
       }
 
-      log('決済画面へ移動します（支払いは手動でお願いします）');
+      // 複数欄まとめて投入: 残りの欄があれば最大5秒待ってから決済へ
+      state.boughtKws.add(kw || '');
+      const fields = kwItems();
+      const remaining = state.matchMode === 'any'
+        ? fields.filter(x => !state.boughtKws.has(x.kw)) : [];
+      if (remaining.length) {
+        log('🧺 残り' + remaining.length + '欄（' + remaining.map(x => x.kw).join('、') +
+          '）を最大5秒待ちます。見つかれば同じカートに追加します');
+        if (!state.batchTimer) {
+          state.batchTimer = setTimeout(() => {
+            state.batchTimer = null;
+            if (state.boughtKws.size && !state.buying) goCheckout('残りの欄が見つからなかったため');
+          }, 5000);
+        }
+        return; // 監視継続（finallyでbuying解除）
+      }
       navigated = true;
-      location.assign(CHECKOUT_URL);
+      goCheckout(fields.length > 1 ? '全' + fields.length + '欄そろいました' : '');
     } finally {
       releaseLock(variant.id);
       if (!navigated) state.buying = false;
@@ -1095,6 +1147,23 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       '）。それまでは候補学習のみで購入しません。このページを開いたままにしてください');
     if (el.scheduleBtn) { el.scheduleBtn.textContent = '⏰ 予約検知中…（タップで解除）'; el.scheduleBtn.classList.add('armed'); }
     if (!state.running) start();
+    // 事前確認: 候補が学習できているかを先に報告する（時刻になってから探し始めない）
+    void (async () => {
+      learnFromPage();
+      const waitStart = Date.now();
+      while (state.deepScanning && Date.now() - waitStart < 90000) {
+        await new Promise(r => setTimeout(r, 500));
+      }
+      if (!state.armedTarget) return;
+      const titles = [...state.candidates.values()].map(c => c.title).filter(Boolean);
+      if (state.candidates.size) {
+        log('✅ 事前確認OK: 候補' + state.candidates.size + '件を単品APIで監視中' +
+          (titles.length ? '（' + titles.slice(0, 3).join(' / ') + '）' : '') +
+          '。予約時刻に在庫が出れば即投入します');
+      } else {
+        log('⚠ 事前確認: 候補がまだ見つかっていません。キーワードの表記・対象コレクションを確認するか、対象商品が出ているコレクションページを開いたままにしてください（予約時刻まで探索は続けます）');
+      }
+    })();
     let warmed = false;
     state.armTimer = setInterval(() => {
       const remain = state.armedTarget - Date.now();
@@ -1116,7 +1185,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
         void deepScan('予約時刻');
         // 3分経っても買えていなければ予約検知を終了する
         state.scheduleStopTimer = setTimeout(() => {
-          if (state.running && !state.buying) {
+          if (state.running && !state.buying && !state.boughtKws.size) {
             stop();
             log('⏰ 予約時刻から3分経過。在庫がなかったため予約検知を終了しました（続けたい場合は今すぐ検知を押してください）');
           }
@@ -1136,6 +1205,8 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
       return;
     }
     state.running = true; state.checks = 0; state.fastChecks = 0; state.seen.clear();
+    state.boughtKws.clear(); state.batchCleared = false;
+    if (state.batchTimer) { clearTimeout(state.batchTimer); state.batchTimer = null; }
     if (el.dot) el.dot.classList.add('on');
     if (el.start) { el.start.textContent = '■ 監視ストップ'; el.start.classList.add('stop'); }
     log('監視開始［APIのみ］' + kwItems().map(x => x.kw + '×' + x.qty + '個').join(' / ') +
@@ -1149,6 +1220,7 @@ user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
     void deepScan('監視開始');
   }
   function stop() {
+    if (state.batchTimer) { clearTimeout(state.batchTimer); state.batchTimer = null; }
     if (state.scheduleStopTimer) { clearTimeout(state.scheduleStopTimer); state.scheduleStopTimer = null; }
     disarmSchedule();
     stopBurst();
